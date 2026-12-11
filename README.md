@@ -135,7 +135,11 @@ report an error, but everything else works with local files.
   as skipped, not failed.
 - `tests/screenshots.py` captures every page with a headless browser. It needs
   Playwright, set up as described in its docstring.
-- A production server (`gunicorn app:server`) is planned for NERSC Spin.
-  gunicorn isn't in `requirements.txt` yet.
+- For a production server (e.g. NERSC Spin), gunicorn serves `app.py`:
+  `gunicorn app:server --bind 0.0.0.0:8050 --workers 2`. The `Dockerfile`
+  builds a container image that does this; on Perlmutter,
+  `podman-hpc build -t deed:0.1 .` then
+  `podman-hpc run --rm -p 8050:8050 deed:0.1`. The image holds the code and the
+  example `.sacc` file (at `/app/`), no other data.
 
 Claude built this code with human input.

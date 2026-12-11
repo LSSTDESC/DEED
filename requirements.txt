@@ -10,6 +10,8 @@ scipy==1.18.0
 getdist==1.7.7
 # qp n(z) files (HDF5), read directly rather than through qp
 h5py==3.16.0
+# production server: gunicorn app:server (see Dockerfile)
+gunicorn==27.0.1
 
 # lsstdesc-dataregistry deps, listed here because the package itself must be
 # installed with --no-deps (see requirements-dataregistry.txt)
