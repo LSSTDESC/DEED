@@ -13,11 +13,15 @@
 
 /* ---------------------------------------------------------------- navbar */
 
+/* Sticky, so it needs a background of its own: dbc.Navbar only sets one when
+   given color=, and without it the page scrolled visibly underneath. The body
+   color follows the light / dark switch. */
 .deed-app .deed-navbar {
     position: sticky;
     top: 0;
     z-index: 1030;
     min-height: var(--deed-navbar-height);
+    background-color: var(--bs-body-bg);
 }
 
 .deed-app .deed-brand {
