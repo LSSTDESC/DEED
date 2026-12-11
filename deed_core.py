@@ -846,6 +846,29 @@ def qp_nz_info(path):
         return {"pdf_type": pdf_name, "n_rows": n_rows, "names": qp_row_names(group, n_rows, nested), "nested": nested}
 
 
+@functools.lru_cache(maxsize = 1024)
+def qp_nz_reason(path):
+    """ qp_nz_reason
+
+        Inputs:
+        - path (str)
+
+        Process:
+        - Runs qp_nz_info and keeps the outcome. Cached separately because
+        lru_cache doesn't cache a raised exception, and the Registry page asks
+        about every HDF5 result on every search -- most of which aren't n(z).
+
+        Outputs:
+        - None if the file is a qp n(z) file DEED can draw, else the reason it
+        isn't (str, without the path)
+    """
+    try:
+        qp_nz_info(path)
+        return None
+    except (ValueError, OSError) as e:
+        return str(e).replace(f": {path!r}", "")
+
+
 def is_qp_nz(path):
     """ is_qp_nz
 
@@ -855,11 +878,7 @@ def is_qp_nz(path):
         Outputs:
         - True if qp_nz_info accepts the file
     """
-    try:
-        qp_nz_info(path)
-        return True
-    except (ValueError, OSError):
-        return False
+    return qp_nz_reason(path) is None
 
 
 @functools.lru_cache(maxsize = MAX_OVERLAY_SACCS)
@@ -2129,6 +2148,27 @@ def _search_registry(registry, name, owner, extension):
     if df.empty:
         return pd.DataFrame(columns = [c.split(".", 1)[1] for c in REGISTRY_COLUMNS])
     return df.sort_values("dataset_id", ascending = False).head(REGISTRY_MAX_ROWS).reset_index(drop = True)
+
+
+@functools.lru_cache(maxsize = 4096)
+def registry_dataset_path(dataset_id):
+    """ registry_dataset_path
+
+        Inputs:
+        - dataset_id (int): dataset_id in the working schema
+
+        Process:
+        - The dataset's absolute path, through the shared connection (one
+        small query, a few ms). Cached: a dataset's path doesn't change.
+
+        Outputs:
+        - path (str), or None if the registry doesn't store the dataset or the
+        lookup fails
+    """
+    try:
+        return get_registry().get_dataset_absolute_path(int(dataset_id), schema = "working")
+    except Exception:
+        return None
 
 
 def kill_port(port):

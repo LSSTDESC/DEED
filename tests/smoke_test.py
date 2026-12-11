@@ -485,6 +485,36 @@ def test_app():
             names = deed_core.qp_nz_info(reg_qp[1]["path"])["names"]
             check("TXPipe layout: bins + 2D row", names == ["bin 0", "bin 1", "bin 2", "bin 3", "bin all (2D)"], str(names))
 
+        ### The Registry page checks HDF5 results by content: the default
+        ### search lists dataset 27 as a qp n(z) file, other HDF5 products are
+        ### listed under .hdf5 but turned down with a reason, and the page's
+        ### Add button for 27 loads it
+        def registry_search(name, file_type):
+            status, resp = post_callback(client, [("reg-results-store", "data")],
+                                         [("reg-search", "n_clicks", 1), ("reg-name", "n_submit", None), ("reg-owner", "n_submit", None)],
+                                         state = [("reg-name", "value", name), ("reg-owner", "value", None), ("reg-type", "value", file_type)])
+            return resp["response"]["reg-results-store"]["data"] if status == 200 else {"error": f"HTTP {status}"}
+
+        results = registry_search("photoz_stack", "loadable")
+        kinds   = {r["dataset_id"]: r["kind"] for r in results.get("rows", [])}
+        check("registry default search finds qp n(z)", kinds.get(QP_REGISTRY_ID) == "nz", results.get("error", str(kinds)))
+
+        other = registry_search("anacal_mask", ".hdf5")
+        turned_down = [r for r in other.get("rows", []) if r["kind"] is None and r["why"]]
+        check("registry turns down non-n(z) HDF5, with a reason", len(turned_down) > 0 and len(turned_down) == len(other.get("rows", [])),
+              other.get("error", f"{len(turned_down)} of {len(other.get('rows', []))}"))
+
+        status, resp = post_callback(client, [("reg-results", "children")],
+                                     [("reg-results-store", "data", {"rows": results["rows"] + other["rows"]}), ("dataset-store", "data", added)])
+        body = json.dumps(resp)
+        check("registry renders Add only for loadable rows", status == 200 and body.count('"registry-add"') == len(results["rows"])
+              and '"qp n(z)"' in body)
+
+        add_button = {"id": {"type": "registry-add", "index": QP_REGISTRY_ID}, "property": "n_clicks", "value": 1}
+        status, resp = update_datasets(f'{{"index":{QP_REGISTRY_ID},"type":"registry-add"}}.n_clicks', added, registry_add = [add_button])
+        page_qp = resp["response"].get("dataset-store", {}).get("data", []) if status == 200 else []
+        check("add qp n(z) from registry page", [d["kind"] for d in page_qp] == ["sacc", "nz"], json.dumps(resp)[:200] if resp else str(status))
+
     remove = [{"id": {"type": "dataset-remove", "index": i}, "property": "n_clicks", "value": 1 if i == 0 else 0} for i in range(len(after))]
     status, resp = update_datasets('{"index":0,"type":"dataset-remove"}.n_clicks', after, remove = remove)
     left = resp["response"]["dataset-store"]["data"] if status == 200 else []

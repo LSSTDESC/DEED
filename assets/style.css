@@ -158,6 +158,12 @@
     border-radius: var(--bs-border-radius-lg);
 }
 
+/* "not loadable" with the reason in its tooltip (Registry page) */
+.deed-app .deed-why {
+    text-decoration: underline dotted;
+    cursor: help;
+}
+
 .deed-app .deed-clamp {
     display: -webkit-box;
     -webkit-line-clamp: 2;
