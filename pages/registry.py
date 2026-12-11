@@ -19,7 +19,16 @@ import pandas as pd
 from dash import dcc, html
 from dash.dependencies import Input, Output, State
 
-from deed_core import KIND_LABELS, REGISTRY_MAX_ROWS, qp_nz_reason, registry_dataset_path, search_registry
+from deed_core import (
+    DEED_READER_CONFIG,
+    DEED_REGISTRY_CONFIG_ENV,
+    KIND_LABELS,
+    REGISTRY_MAX_ROWS,
+    qp_nz_reason,
+    registry_access,
+    registry_dataset_path,
+    search_registry,
+)
 from deed_ui import card, empty_state
 
 dash.register_page(__name__, path = "/registry", name = "Registry", order = 2, title = "DEED -- Registry")
@@ -207,7 +216,7 @@ def render_results(results, datasets):
     capped = f" (newest {REGISTRY_MAX_ROWS} shown)" if len(rows) >= REGISTRY_MAX_ROWS else ""
     return card(
         f"{len(rows)} dataset{'s' if len(rows) != 1 else ''}{capped}",
-        dbc.Table(
+        [access_note(), dbc.Table(
             [
                 html.Thead(html.Tr([html.Th("id", className = "text-end"), html.Th("Name"), html.Th("Version"), html.Th("Owner"),
                                     html.Th("Type"), html.Th("Created"), html.Th("")])),
@@ -217,5 +226,29 @@ def render_results(results, datasets):
             hover      = True,
             responsive = True,
             className  = "mb-0 align-middle",
-        ),
+        )],
     )
+
+
+def access_note():
+    """ access_note
+
+        Outputs:
+        - which registry account DEED is connected as: a quiet line when it is
+        read-only, a warning when it could write (see deed_core.open_registry),
+        or None before the first connection
+    """
+    access = registry_access()
+    if access is None:
+        return None
+    if access["can_write"]:
+        return dbc.Alert(
+            [
+                html.Strong("Connected with write access "),
+                f"(account {access['user']}, config {access['config']}). DEED only reads from the registry: put an "
+                f"owner-only copy of the shared .reader_config at {DEED_READER_CONFIG}, or point ${DEED_REGISTRY_CONFIG_ENV} at one.",
+            ],
+            color = "warning", className = "py-2 small",
+        )
+    state = "read-only" if access["can_write"] is False else "privileges unchecked"
+    return html.Div(f"Connected as {access['user'] or 'unknown'} ({state}).", className = "small text-body-secondary mb-2")

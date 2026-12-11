@@ -38,10 +38,12 @@ HAVE_QP       = os.path.isfile(QP_NZ_PATH) and os.path.isfile(QP_NOT_NZ)
 ### (4 tomographic bins + the 2D row), in the working schema
 QP_REGISTRY_ID = 27
 
-### Where dataregistry looks for its config when none is given (dataregistry 1.7.0, db_basic.py)
-REGISTRY_CONFIGS = [os.environ.get("DATAREG_CONFIG", ""),
-                    "/global/common/software/lsst/dbaccess/dataregistry/data/.writer_config",
-                    os.path.expanduser("~/.config_reg_access")]
+### Where DEED looks for a registry config (deed_core.registry_config), then
+### where dataregistry looks when DEED leaves it to the library (dataregistry
+### 1.7.0, db_basic.py)
+WRITER_CONFIG    = "/global/common/software/lsst/dbaccess/dataregistry/data/.writer_config"
+REGISTRY_CONFIGS = [os.environ.get("DEED_DATAREG_CONFIG", ""), os.path.expanduser("~/.config_reg_reader"),
+                    os.environ.get("DATAREG_CONFIG", ""), WRITER_CONFIG, os.path.expanduser("~/.config_reg_access")]
 HAVE_REGISTRY = any(p and os.access(p, os.R_OK) for p in REGISTRY_CONFIGS)
 
 FAILURES = []
@@ -510,6 +512,14 @@ def test_app():
         check("registry renders Add only for loadable rows", status == 200 and body.count('"registry-add"') == len(results["rows"])
               and '"qp n(z)"' in body)
 
+        ### Which account the page is connected as
+        access = deed_core.registry_access()
+        if os.path.isfile(deed_core.DEED_READER_CONFIG) and not os.environ.get("DEED_DATAREG_CONFIG"):
+            check("registry connects read-only with ~/.config_reg_reader", access is not None and access["can_write"] is False, str(access))
+            check("registry page says read-only", "read-only" in body)
+        else:
+            skip("registry read-only connection", "no ~/.config_reg_reader (or DEED_DATAREG_CONFIG overrides it)")
+
         add_button = {"id": {"type": "registry-add", "index": QP_REGISTRY_ID}, "property": "n_clicks", "value": 1}
         status, resp = update_datasets(f'{{"index":{QP_REGISTRY_ID},"type":"registry-add"}}.n_clicks', added, registry_add = [add_button])
         page_qp = resp["response"].get("dataset-store", {}).get("data", []) if status == 200 else []
@@ -519,6 +529,47 @@ def test_app():
     status, resp = update_datasets('{"index":0,"type":"dataset-remove"}.n_clicks', after, remove = remove)
     left = resp["response"]["dataset-store"]["data"] if status == 200 else []
     check("remove", [d["origin"] for d in left] == [d["origin"] for d in after[1:]])
+
+
+def test_registry_config():
+    """Config choice order, and the write-access warning."""
+    print("registry config")
+    import logging
+    import unittest.mock
+    import deed_core
+
+    with unittest.mock.patch.dict(os.environ, {}, clear = False):
+        os.environ.pop("DEED_DATAREG_CONFIG", None)
+        with unittest.mock.patch.object(deed_core, "DEED_READER_CONFIG", "/no/such/reader_config"):
+            check("no reader copy: dataregistry's default", deed_core.registry_config() is None)
+        with unittest.mock.patch.object(deed_core, "DEED_READER_CONFIG", __file__):
+            check("reader copy present: used", deed_core.registry_config() == __file__)
+            os.environ["DEED_DATAREG_CONFIG"] = "/env/config"
+            check("$DEED_DATAREG_CONFIG beats the reader copy", deed_core.registry_config() == "/env/config")
+            check("explicit config beats both", deed_core.registry_config("/explicit") == "/explicit")
+
+    if not os.access(WRITER_CONFIG, os.R_OK):
+        skip("write-access warning", NO_REGISTRY)
+        return
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    capture = Capture()
+    deed_core.LOGGER.addHandler(capture)
+    try:
+        deed_core._REGISTRY_ACCESS.pop(WRITER_CONFIG, None)
+        deed_core.open_registry(WRITER_CONFIG)
+    finally:
+        deed_core.LOGGER.removeHandler(capture)
+    access = deed_core._REGISTRY_ACCESS.get(WRITER_CONFIG, {})
+    check("writer config is flagged as able to write", access.get("can_write") is True, str(access))
+    check("and logs a warning", any("write access" in m for m in capture.messages), str(capture.messages))
 
 
 if __name__ == "__main__":

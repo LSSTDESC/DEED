@@ -10,6 +10,7 @@ Nothing in this module builds Dash layout or registers callbacks.
 import argparse
 import base64
 import functools
+import logging
 import os
 import re
 import subprocess
@@ -1209,8 +1210,7 @@ def registry_keywords(dataset_id):
         return query(get_registry())
     except Exception:
         ### Reconnect once, as search_registry does
-        global _REGISTRY
-        _REGISTRY = None
+        reset_registry()
         return query(get_registry())
 
 
@@ -2041,7 +2041,7 @@ def resolve_registry_path(dataset_id, config_file=None, check = check_dataset_ex
         working schema -- this is the table's primary key, so it's unique by
         construction (unlike name or relative_path, no disambiguation is needed)
         - config_file (str or None): path to a dataregistry config file;
-        None uses the library's default config resolution (NERSC by default)
+        None picks one as registry_config does (read-only where possible)
 
         Process:
         - Resolves the dataset's absolute path on disk directly by dataset_id,
@@ -2054,9 +2054,7 @@ def resolve_registry_path(dataset_id, config_file=None, check = check_dataset_ex
         Outputs:
         - path (str): absolute path of the registered dataset
     """
-    from dataregistry import DataRegistry
-
-    registry = DataRegistry(config_file = config_file)
+    registry = open_registry(config_file)
     path     = registry.get_dataset_absolute_path(dataset_id, schema = "working", silent = False)
     if path is None:
         raise ValueError(f"dataset_id {dataset_id} is not stored by the Data Registry, so it has no path DEED can open")
@@ -2070,29 +2068,166 @@ REGISTRY_COLUMNS = [
 ]
 REGISTRY_MAX_ROWS = 200
 
-_REGISTRY = None
+### Which Data Registry config DEED connects with
+###
+### DEED only reads from the registry, so it should hold read-only credentials.
+### dataregistry's own resolution (DATAREG_CONFIG, then the shared config at
+### NERSC) lands on the shared *writer* config, and the shared reader config
+### can't be used in its place: dataregistry refuses any config file other
+### people can read, exempting only the writer one. So DEED looks first for a
+### private copy of the reader config (mode 600):
+###   1. an explicit config file (--registry-config)
+###   2. $DEED_DATAREG_CONFIG -- DEED's own variable, so pointing DEED at the
+###      reader config doesn't change DATAREG_CONFIG, which registering datasets
+###      needs to leave on the writer config. On Spin: a secret mounted as a file.
+###   3. ~/.config_reg_reader, if it exists
+###   4. dataregistry's default resolution, as before
+### and warns, once per config, if what it connected with can write.
+DEED_REGISTRY_CONFIG_ENV = "DEED_DATAREG_CONFIG"
+DEED_READER_CONFIG       = os.path.expanduser("~/.config_reg_reader")
+
+LOGGER = logging.getLogger("deed")
+
+### config path (or None for dataregistry's default) -> what registry_access found
+_REGISTRY_ACCESS = {}
+
+### config path (or None) -> shared DataRegistry connection, see get_registry
+_REGISTRIES = {}
+
+
+def registry_config(config_file = None):
+    """ registry_config
+
+        Inputs:
+        - config_file (str or None): an explicitly chosen config file
+
+        Process:
+        - Picks the config DEED connects with, in the order listed above
+
+        Outputs:
+        - path (str), or None to leave it to dataregistry's default resolution
+    """
+    if config_file:
+        return config_file
+    if os.environ.get(DEED_REGISTRY_CONFIG_ENV):
+        return os.path.expanduser(os.environ[DEED_REGISTRY_CONFIG_ENV])
+    if os.path.isfile(DEED_READER_CONFIG):
+        return DEED_READER_CONFIG
+    return None
+
+
+def registry_can_write(registry):
+    """ registry_can_write
+
+        Inputs:
+        - registry (dataregistry.DataRegistry): an open connection
+
+        Process:
+        - Asks the database whether the connected account has INSERT, UPDATE or
+        DELETE on any table of the namespace DEED reads -- its working and
+        production schemas (lsst_desc_working / lsst_desc_production). Other
+        namespaces don't count: the shared reader account can write to the
+        tutorial_* schemas, by design, and DEED never touches them.
+        Read-only: it only queries privileges.
+
+        Outputs:
+        - (user (str), can_write (bool))
+    """
+    import sqlalchemy as sa
+
+    namespace = registry.db_connection.namespace or "lsst_desc"
+    schemas   = [f"{namespace}_working", f"{namespace}_production"]
+    with registry.db_connection.engine.connect() as conn:
+        user  = conn.execute(sa.text("select current_user")).scalar()
+        write = conn.execute(sa.text("""
+            select coalesce(bool_or(
+                       has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'INSERT')
+                    or has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'UPDATE')
+                    or has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'DELETE')), false)
+            from information_schema.tables
+            where table_schema = any(:schemas)
+        """), {"schemas": schemas}).scalar()
+    return user, bool(write)
+
+
+def open_registry(config_file = None):
+    """ open_registry
+
+        Inputs:
+        - config_file (str or None): an explicitly chosen config file
+
+        Process:
+        - Opens a DataRegistry connection with the config registry_config picks.
+        - The first time a given config is used, checks whether its account can
+        write, records the answer (see registry_access), and logs a warning if
+        it can. A failed check is logged too, but doesn't stop the connection.
+
+        Outputs:
+        - dataregistry.DataRegistry
+    """
+    from dataregistry import DataRegistry
+
+    path     = registry_config(config_file)
+    registry = DataRegistry(config_file = path)
+
+    if path not in _REGISTRY_ACCESS:
+        shown = path or "dataregistry's default (on NERSC, the shared writer config)"
+        try:
+            user, can_write = registry_can_write(registry)
+        except Exception as e:
+            user, can_write = None, None
+            LOGGER.warning("Couldn't check the Data Registry account's privileges (config %s): %s", shown, e)
+        _REGISTRY_ACCESS[path] = {"config": shown, "user": user, "can_write": can_write}
+        if can_write:
+            LOGGER.warning(
+                "DEED is connected to the Data Registry with write access (account %s, config %s). DEED only "
+                "reads: put an owner-only copy of the shared .reader_config at %s, or point $%s at one.",
+                user, shown, DEED_READER_CONFIG, DEED_REGISTRY_CONFIG_ENV,
+            )
+    return registry
+
+
+def registry_access(config_file = None):
+    """ registry_access
+
+        Inputs:
+        - config_file (str or None): as for open_registry
+
+        Outputs:
+        - dict with "config" (str), "user" (str or None) and "can_write" (bool,
+        or None if unchecked) for the config DEED would use -- or None if DEED
+        hasn't connected with it yet
+    """
+    return _REGISTRY_ACCESS.get(registry_config(config_file))
 
 
 def get_registry(config_file = None):
     """ get_registry
 
         Inputs:
-        - config_file (str or None): dataregistry config file, None for the
-        library's default resolution (see deed_notes/open_questions.md: on NERSC
-        that currently means the shared writer config)
+        - config_file (str or None): as for open_registry
 
         Process:
-        - Opens one DataRegistry connection and reuses it, so every search on the
-        Registry page doesn't pay for a new database connection
+        - Opens one DataRegistry connection per config and reuses it, so every
+        search on the Registry page doesn't pay for a new database connection
 
         Outputs:
         - dataregistry.DataRegistry
     """
-    global _REGISTRY
-    if _REGISTRY is None:
-        from dataregistry import DataRegistry
-        _REGISTRY = DataRegistry(config_file = config_file)
-    return _REGISTRY
+    path = registry_config(config_file)
+    if path not in _REGISTRIES:
+        _REGISTRIES[path] = open_registry(path)
+    return _REGISTRIES[path]
+
+
+def reset_registry():
+    """ reset_registry
+
+        Process:
+        - Drops the shared connections, so the next get_registry reconnects
+        (after the database drops an idle connection, or restarts)
+    """
+    _REGISTRIES.clear()
 
 
 def search_registry(name = None, owner = None, extension = None):
@@ -2118,8 +2253,7 @@ def search_registry(name = None, owner = None, extension = None):
     except Exception:
         ### A long-running server's connection can be dropped by the database
         ### (idle timeout, restart); reconnect once before giving up
-        global _REGISTRY
-        _REGISTRY = None
+        reset_registry()
         return _search_registry(get_registry(), name, owner, extension)
 
 

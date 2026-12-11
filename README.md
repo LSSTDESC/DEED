@@ -102,15 +102,30 @@ A switch in the navbar toggles light and dark mode.
 ## Data Registry access
 
 Registry lookups (`--registry-id`, the sidebar's ID box, the Registry page)
-need a DESC account at NERSC. dataregistry looks for its config in this order:
+need a DESC account at NERSC. DEED only reads from the registry, so it should
+connect with the **read-only** account. NERSC's shared directory
+`/global/common/software/lsst/dbaccess/dataregistry/data/` (readable by the
+`lsst` group) holds a `.reader_config` as well as the `.writer_config`, but
+dataregistry refuses any config file other people can read, except the shared
+writer one. So make a private copy of the reader config, once:
 
-1. the `DATAREG_CONFIG` environment variable;
-2. NERSC's shared config under `/global/common/software/lsst/dbaccess/dataregistry/`,
-   readable by the `lsst` group;
-3. `~/.config_reg_access`.
+```bash
+install -m 600 /global/common/software/lsst/dbaccess/dataregistry/data/.reader_config ~/.config_reg_reader
+```
 
-`--registry-config` overrides all three. Off NERSC, the registry features
-report an error, but everything else works with local files.
+DEED picks its config in this order:
+
+1. `--registry-config`;
+2. the `DEED_DATAREG_CONFIG` environment variable (DEED's own, so it doesn't
+   change `DATAREG_CONFIG`, which registering datasets needs);
+3. `~/.config_reg_reader`, if it exists;
+4. dataregistry's own resolution: `DATAREG_CONFIG`, then the shared writer
+   config at NERSC, then `~/.config_reg_access`.
+
+If the account it connects with can write to the registry, DEED logs a warning
+and the Registry page says so. Otherwise the page shows "Connected as
+reg_reader (read-only)". Off NERSC, the registry features report an error, but
+everything else works with local files.
 
 ## Other front ends and tests
 

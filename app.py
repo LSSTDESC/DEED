@@ -294,7 +294,9 @@ def main():
                         help = "path to a local .sacc file, a .txt MCMC chain file or a qp n(z) HDF5 file (repeatable)")
     parser.add_argument("--registry-id", action = "append", default = [], type = int,
                         help = "dataset_id (in the working schema) to look up in the DESC Data Registry (repeatable)")
-    parser.add_argument("--registry-config", default = None, help = "optional dataregistry config file (defaults to NERSC config resolution)")
+    parser.add_argument("--registry-config", default = None,
+                        help = "dataregistry config file; by default $DEED_DATAREG_CONFIG, then ~/.config_reg_reader "
+                               "(an owner-only copy of the read-only config), then dataregistry's own resolution")
     parser.add_argument("--port", type = int, default = 8050)
     parser.add_argument("--host", default = "127.0.0.1",
                         help = "interface to listen on (default 127.0.0.1, this machine only; pass it explicitly "
