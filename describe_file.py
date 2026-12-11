@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 
 ### Values for FileDescription.deed_support
-SUPPORTED = "supported"           # plot.py / plot_many.py can plot it today
+SUPPORTED = "supported"           # DEED can plot it today (plot_many.py / app.py; qp n(z) in app.py only)
 PLANNED = "new loader needed"     # plottable, DEED doesn't read it yet
 DISPLAY_ONLY = "display only"     # already a finished picture or a table of values
 NOT_PLOTTABLE = "not plottable"   # nothing to plot, or unsafe to open
@@ -318,7 +318,8 @@ def _describe_qp(path, f):
 
         Inputs:
         - path (str): file being described
-        - f (h5py.File): open file with qp's meta / data layout
+        - f (h5py.File or h5py.Group): the group holding qp's meta / data --
+        the file itself, or TXPipe's nested qp/ group
 
         Process:
         - Reads the parameterization (pdf_name), the number of rows, the grid and
@@ -363,6 +364,8 @@ def _describe_qp(path, f):
             details = details,
         )
     if n_rows is not None and n_rows <= MAX_NZ_ROWS:
+        ### app.py reads hist and interp n(z) (deed_core.QP_NZ_TYPES); others need qp
+        readable = pdf_name in ("hist", "interp")
         return FileDescription(
             path = path,
             file_type = "qp ensemble (HDF5) -- n(z) stack",
@@ -373,11 +376,13 @@ def _describe_qp(path, f):
                 f"Read as redshift because of: {'; '.join(evidence)}."
             ),
             plotting = (
-                "Fits DEED's existing n(z) view: one curve per bin, colored like the sacc n(z) tab, "
-                "with the 2D row drawn separately. It can also be overlaid on the n(z) stored in a "
-                "sacc file, to check that the two agree. Read with qp.read and evaluate with .pdf(z)."
+                "Drawn in DEED's n(z) view (app.py): one curve per row, normalized to unit area, "
+                "overlaid with the n(z) stored in any loaded sacc file to check that the two agree."
+                if readable else
+                "Fits DEED's n(z) view, but app.py reads only hist and interp ensembles; this type "
+                "needs qp.read and .pdf(z)."
             ),
-            deed_support = PLANNED,
+            deed_support = SUPPORTED if readable else PLANNED,
             details = details,
         )
     return FileDescription(
@@ -528,6 +533,10 @@ def describe_hdf5(path):
 
         if {"meta", "data"} <= top:
             desc = _describe_qp(path, f)
+        elif "qp" in top and {"meta", "data"} <= set(f["qp"].keys()):
+            ### TXPipe's QPBaseFile (QPNOfZFile, ...) writes the ensemble under qp/
+            desc = _describe_qp(path, f["qp"])
+            desc.file_type += ", TXPipe layout (qp/ group)"
         elif "qps" in top:
             names = list(f["qps"].keys())
             desc = FileDescription(

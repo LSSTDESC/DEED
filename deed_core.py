@@ -88,6 +88,15 @@ MAX_OVERLAY_CHAINS = len(DATASET_COLORS) * len(DATASET_LINESTYLES)
 MAX_OVERLAY_SACCS  = len(DATASET_COLORS) * len(DATASET_SYMBOLS)
 MAX_OVERLAY        = {"chain": MAX_OVERLAY_CHAINS, "sacc": MAX_OVERLAY_SACCS}
 
+### Which style-slot pool (and so which MAX_OVERLAY cap) each dataset kind draws
+### from. A qp n(z) file ("nz") is drawn in the same n(z) figure as the sacc
+### files' n(z), where the linestyle is all that identifies the file, so it has
+### to share the sacc pool: two files must never get the same linestyle there.
+STYLE_POOL  = {"chain": "chain", "sacc": "sacc", "nz": "sacc"}
+
+### How each kind is named on the page
+KIND_LABELS = {"chain": "chain", "sacc": "sacc", "nz": "qp n(z)"}
+
 ### Fractional x-offset applied per dataset when several data vectors are
 ### overplotted, so points measured in the same angular bin don't hide each
 ### other. Multiplicative because the x axes are logarithmic. The true x is
@@ -459,10 +468,11 @@ def make_nz_figure(saccs, nz_frames, selected_tracers, theme = "light"):
     """ make_nz_figure
 
         Inputs:
-        - saccs (list of dict): sacc dataset entries, in load order, supplying
-        the label and linestyle each file is drawn with
-        - nz_frames (list of Pandas DataFrame): the build_nz_df output for each
-        entry in saccs, in the same order, containing z and n(z) per tracer
+        - saccs (list of dict): sacc and qp n(z) dataset entries, in load order,
+        supplying the label and linestyle each file is drawn with
+        - nz_frames (list of Pandas DataFrame): the n(z) of each entry in saccs
+        (build_nz_df for a sacc file, load_qp_nz for a qp file -- see
+        nz_frame), in the same order, containing z and n(z) per tracer
         - selected_tracers (list of str), the list of tracers whose n(z)s we are plotting
         - theme (str): "light" or "dark"; on a dark page the tracer colors are
         drawn from the light end of each color scale instead of the dark end
@@ -478,6 +488,7 @@ def make_nz_figure(saccs, nz_frames, selected_tracers, theme = "light"):
         symbol (the one it is drawn with in the data-vector view) is added to
         the line to keep every file distinguishable.
         - A tracer that only some files have is drawn for the files that have it.
+        - The hover box gives each curve's mean redshift.
 
         Outputs:
         - fig (plotly go.Figure)
@@ -509,6 +520,7 @@ def make_nz_figure(saccs, nz_frames, selected_tracers, theme = "light"):
             if sub.empty:
                 continue
 
+            mean_z = nz_mean_z(sub)
             fig.add_trace(
                 go.Scatter(
                     x                  = sub["z"],
@@ -519,7 +531,7 @@ def make_nz_figure(saccs, nz_frames, selected_tracers, theme = "light"):
                     legendgroup        = entry["label"],
                     legendgrouptitle   = dict(text = entry["label"]) if len(saccs) > 1 else None,
                     line               = dict(color = color_map[name], dash = PLOTLY_DASHES[entry["linestyle"]]),
-                    hovertemplate      = f"{entry['label']}<br>{name}<br>z=%{{x:.3f}}<br>n(z)=%{{y:.3f}}<extra></extra>",
+                    hovertemplate      = f"{entry['label']}<br>{name} (mean z={mean_z:.3f})<br>z=%{{x:.3f}}<br>n(z)=%{{y:.3f}}<extra></extra>",
                 )
             )
 
@@ -677,7 +689,7 @@ def make_covariance_figure(s, df, mode, label = None):
 ### The dashboard holds a list of datasets rather than a single path. Each entry
 ### is a plain dict (it lives in a dcc.Store, so it has to be JSON-serializable):
 ###
-###   {"path": str, "origin": str, "kind": "chain"|"sacc", "label": str,
+###   {"path": str, "origin": str, "kind": "chain"|"sacc"|"nz", "label": str,
 ###    "slot": int, "color": str, "linestyle": str, "symbol": str|None,
 ###    "provenance": "observation"|"simulation"|"unknown"}
 ###
@@ -695,10 +707,268 @@ def dataset_kind(path):
         Inputs:
         - path (str): path to a dataset file
 
+        Process:
+        - .txt is an MCMC chain and .sacc a sacc file, by extension. Anything
+        else is looked at by content: a qp ensemble of redshift distributions
+        (see qp_nz_info) is "nz". Registry paths don't always carry an
+        extension, so the qp check can't go by name.
+
         Outputs:
-        - "chain" for a .txt MCMC chain, "sacc" otherwise
+        - "chain", "nz", or "sacc" (the fallback, as before qp support)
     """
-    return "chain" if path.endswith(".txt") else "sacc"
+    if path.endswith(".txt"):
+        return "chain"
+    if path.endswith(".sacc"):
+        return "sacc"
+    return "nz" if is_qp_nz(path) else "sacc"
+
+
+### ------------------------------------------------------------- qp n(z) files
+###
+### qp stores ensembles of 1D distributions in HDF5: meta/ (pdf_name, the grid),
+### data/ (one row per distribution) and an optional ancil/ (per-row columns).
+### A plain qp file has those three at the top level; TXPipe's QPNOfZFile nests
+### them under a qp/ group and writes one row per tomographic bin, the last row
+### being the 2D (non-tomographic) n(z). See deed_notes/qp_internals.md.
+###
+### Read with h5py rather than qp: n(z) files come as `hist` or `interp`, both
+### of which are a grid plus values, and h5py is a much lighter dependency than
+### qp's stack. Other parametrizations are refused with a message saying so.
+
+### qp parametrizations DEED reads, and the meta / data keys each stores its
+### grid and values under
+QP_NZ_TYPES = {"hist": ("bins", "pdfs"), "interp": ("xvals", "yvals")}
+
+### ancil columns that name the rows, checked in this order
+QP_ROW_NAME_COLUMNS = ("tracer", "name", "label", "bin", "selection")
+
+
+def find_qp_group(f):
+    """ find_qp_group
+
+        Inputs:
+        - f (h5py.File): an open HDF5 file
+
+        Outputs:
+        - (group, nested): the group holding qp's meta/ and data/, and whether it
+        is TXPipe's nested qp/ layout; (None, False) if the file isn't qp
+    """
+    if {"meta", "data"} <= set(f.keys()):
+        return f, False
+    if "qp" in f and {"meta", "data"} <= set(f["qp"].keys()):
+        return f["qp"], True
+    return None, False
+
+
+def qp_row_names(group, n_rows, nested):
+    """ qp_row_names
+
+        Inputs:
+        - group (h5py.Group): the qp group
+        - n_rows (int): number of distributions in the ensemble
+        - nested (bool): TXPipe's nested qp/ layout
+
+        Process:
+        - Uses an ancil column of row names if the writer stored one (e.g. the
+        dropout-selection example's "bin"). Otherwise, in TXPipe's layout, rows
+        are tomographic bins and the last is the 2D n(z), named so it sorts after
+        the bins; anything else is numbered.
+
+        Outputs:
+        - names (list of str), one per row, unique
+    """
+    if "ancil" in group:
+        for col in QP_ROW_NAME_COLUMNS:
+            if col in group["ancil"] and group["ancil"][col].shape[:1] == (n_rows,):
+                values = group["ancil"][col][()]
+                names  = [v.decode() if isinstance(v, bytes) else str(v) for v in values]
+                if len(set(names)) == n_rows:
+                    return names
+    if nested and n_rows > 1:
+        return [f"bin {i}" for i in range(n_rows - 1)] + ["bin all (2D)"]
+    return [f"row {i}" for i in range(n_rows)]
+
+
+@functools.lru_cache(maxsize = 64)
+def qp_nz_info(path):
+    """ qp_nz_info
+
+        Inputs:
+        - path (str): path to a candidate qp n(z) file
+
+        Process:
+        - Checks that the file is a qp ensemble DEED can draw as n(z): HDF5 in
+        one of the two layouts above, a `hist` or `interp` parametrization, few
+        enough rows to be bins rather than per-object PDFs, and some evidence
+        that x is redshift (describe_file's test: a grid starting at 0 and
+        ending between 1 and 10, or photo-z columns in ancil). qp records no
+        variable name, so without that evidence the file is refused rather than
+        drawn on a redshift axis.
+        - Cached by path: dataset_kind asks on every add / remove.
+
+        Outputs:
+        - dict: pdf_type, n_rows, names, nested
+        - raises ValueError naming the reason when the file isn't one
+    """
+    import h5py
+    from describe_file import MAX_NZ_ROWS, _redshift_evidence
+
+    if not h5py.is_hdf5(path):
+        raise ValueError(f"not an HDF5 file: {path!r}")
+    with h5py.File(path, "r") as f:
+        group, nested = find_qp_group(f)
+        if group is None:
+            raise ValueError(f"HDF5, but not a qp ensemble (no meta/ and data/ groups): {path!r}")
+
+        pdf_name = group["meta"]["pdf_name"][0] if "pdf_name" in group["meta"] else b"unknown"
+        pdf_name = pdf_name.decode() if isinstance(pdf_name, bytes) else str(pdf_name)
+        if pdf_name not in QP_NZ_TYPES:
+            raise ValueError(
+                f"qp ensemble of type {pdf_name!r}; DEED draws n(z) from {' and '.join(QP_NZ_TYPES)} ensembles only: {path!r}"
+            )
+
+        grid_key, values_key = QP_NZ_TYPES[pdf_name]
+        grid   = group["meta"][grid_key][()].squeeze()
+        n_rows = group["data"][values_key].shape[0]
+        ancil  = list(group["ancil"].keys()) if "ancil" in group else []
+
+        if n_rows > MAX_NZ_ROWS:
+            raise ValueError(
+                f"qp ensemble with {n_rows:,} rows -- per-object PDFs rather than tomographic n(z) "
+                f"(at most {MAX_NZ_ROWS} rows are read as n(z)): {path!r}"
+            )
+        if not _redshift_evidence(grid, ancil):
+            raise ValueError(
+                f"qp ensemble whose x grid ({grid.min():.3g} to {grid.max():.3g}) doesn't look like redshift, "
+                f"and qp records no variable name, so it isn't drawn as n(z): {path!r}"
+            )
+
+        return {"pdf_type": pdf_name, "n_rows": n_rows, "names": qp_row_names(group, n_rows, nested), "nested": nested}
+
+
+def is_qp_nz(path):
+    """ is_qp_nz
+
+        Inputs:
+        - path (str)
+
+        Outputs:
+        - True if qp_nz_info accepts the file
+    """
+    try:
+        qp_nz_info(path)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+@functools.lru_cache(maxsize = MAX_OVERLAY_SACCS)
+def load_qp_nz(path):
+    """ load_qp_nz
+
+        Inputs:
+        - path (str): path to a qp n(z) file (see qp_nz_info)
+
+        Process:
+        - Reads each row as an n(z) curve: for `interp` the values at the stored
+        grid; for `hist` the bin heights at the bin centers.
+        - Normalizes each curve to unit area, as qp itself does when it reads
+        these types (a TXPipe hist file stores probability per bin, not
+        density). sacc n(z) written by forecasting codes are normalized too, so
+        the two overlay on the same axes. A curve with zero area is left at zero.
+        - Cached by path, like load_dataset_bundle.
+
+        Outputs:
+        - Pandas DataFrame with columns tracer, z, nz -- the same shape
+        build_nz_df gives for a sacc file, so make_nz_figure draws either
+    """
+    import h5py
+
+    info = qp_nz_info(path)
+    grid_key, values_key = QP_NZ_TYPES[info["pdf_type"]]
+    with h5py.File(path, "r") as f:
+        group, _ = find_qp_group(f)
+        grid   = group["meta"][grid_key][()].squeeze().astype(float)
+        values = np.atleast_2d(group["data"][values_key][()]).astype(float)
+
+    if info["pdf_type"] == "hist":
+        widths = np.diff(grid)
+        z      = 0.5 * (grid[1:] + grid[:-1])
+        areas  = (values * widths).sum(axis = 1)
+    else:
+        z      = grid
+        areas  = np.trapezoid(values, z, axis = 1)
+
+    rows = []
+    for name, nz, area in zip(info["names"], values, areas):
+        nz = nz / area if area > 0 else nz
+        rows.append(pd.DataFrame({"tracer": name, "z": z, "nz": nz}))
+    return pd.concat(rows, ignore_index = True)
+
+
+def nz_frame(entry):
+    """ nz_frame
+
+        Inputs:
+        - entry (dict): a sacc or qp n(z) dataset entry
+
+        Outputs:
+        - its n(z) as a Pandas DataFrame (tracer, z, nz)
+    """
+    if entry["kind"] == "nz":
+        return load_qp_nz(entry["path"])
+    return load_dataset_bundle(entry["path"])[2]
+
+
+def nz_entries(datasets):
+    """ nz_entries
+
+        Inputs:
+        - datasets (list of dict): dataset entries
+
+        Outputs:
+        - the entries that have n(z) to draw -- sacc files and qp n(z) files --
+        in load order
+    """
+    return [d for d in (datasets or []) if d["kind"] in ("sacc", "nz")]
+
+
+def shared_nz_tracers(entries):
+    """ shared_nz_tracers
+
+        Inputs:
+        - entries (list of dict): sacc and qp n(z) entries
+
+        Process:
+        - The union of the n(z) curves' names across files, with which files
+        lack each one (the same rule as shared_sacc_contents: a name only some
+        files have stays selectable, annotated)
+
+        Outputs:
+        - tracers (list of str), natural-sorted
+        - missing (dict): tracer -> labels of the files lacking it
+    """
+    names   = [set(nz_frame(d)["tracer"].unique()) for d in entries]
+    tracers = sorted(set().union(*names), key = natural_key) if names else []
+    missing = {}
+    for t in tracers:
+        absent = [d["label"] for d, have in zip(entries, names) if t not in have]
+        if absent:
+            missing[t] = absent
+    return tracers, missing
+
+
+def nz_mean_z(sub):
+    """ nz_mean_z
+
+        Inputs:
+        - sub (Pandas DataFrame): one curve's z and nz columns
+
+        Outputs:
+        - the curve's mean redshift (float), or nan if it has no area
+    """
+    area = np.trapezoid(sub["nz"], sub["z"])
+    return float(np.trapezoid(sub["z"] * sub["nz"], sub["z"]) / area) if area > 0 else float("nan")
 
 
 def dataset_labels(paths):
@@ -748,14 +1018,15 @@ def assign_style_slots(entries):
         for as long as it stays loaded.
         - Chains and sacc files draw from separate slot pools: no figure mixes
         the two kinds, so the first chain and the first sacc file can both be
-        blue without ever being confusable.
+        blue without ever being confusable. qp n(z) files share the sacc pool
+        (see STYLE_POOL).
 
         Outputs:
         - None (entries are updated in place)
     """
-    for kind, cap in MAX_OVERLAY.items():
+    for pool, cap in MAX_OVERLAY.items():
 
-        group = [e for e in entries if e["kind"] == kind]
+        group = [e for e in entries if STYLE_POOL[e["kind"]] == pool]
         taken = {e["slot"] for e in group if e.get("slot") is not None}
 
         for entry in group:
@@ -810,7 +1081,7 @@ def normalize_datasets(items):
         ### the linestyle to identify the file -- so there it has to vary first
         ### (slot % 3), in step with the color the same file carries in the
         ### data-vector view.
-        if entry["kind"] == "sacc":
+        if STYLE_POOL[entry["kind"]] == "sacc":
             entry["linestyle"] = DATASET_LINESTYLES[entry["slot"] %  len(DATASET_LINESTYLES)]
             entry["symbol"]    = DATASET_SYMBOLS[entry["slot"]    // len(DATASET_COLORS)]
         else:
@@ -1654,9 +1925,11 @@ def add_dataset(datasets, path, origin):
         return dash.no_update, f"{os.path.basename(path)} is already loaded."
 
     kind = dataset_kind(path)
-    if len(datasets_of_kind(datasets, kind)) >= MAX_OVERLAY[kind]:
+    pool = STYLE_POOL[kind]
+    if len([d for d in datasets if STYLE_POOL[d["kind"]] == pool]) >= MAX_OVERLAY[pool]:
+        what = "sacc + qp n(z)" if pool == "sacc" else kind
         return dash.no_update, (
-            f"Already overplotting {MAX_OVERLAY[kind]} {kind} datasets, which is as many as can be "
+            f"Already overplotting {MAX_OVERLAY[pool]} {what} datasets, which is as many as can be "
             f"told apart -- remove one first."
         )
 
@@ -1665,14 +1938,14 @@ def add_dataset(datasets, path, origin):
         return dash.no_update, f"Error: {provenance_conflict_text(origin)}"
 
     datasets = normalize_datasets(datasets + [{"path": path, "origin": origin, "provenance": provenance}])
-    message  = f"Added {os.path.basename(path)} ({kind}, from {origin})."
+    message  = f"Added {os.path.basename(path)} ({KIND_LABELS[kind]}, from {origin})."
 
     if provenance == PROVENANCE_UNKNOWN:
         message += (
             " Warning: it is tagged neither observation nor simulation, so its data provenance has not been "
             "established and its plots are watermarked."
         )
-    elif provenance_check(datasets_of_kind(datasets, kind))[0]:
+    elif provenance_check([d for d in datasets if STYLE_POOL[d["kind"]] == pool])[0]:
         message += f" Warning: it is {provenance} data, so it won't be overplotted with the other side's {kind} datasets."
     return datasets, message
 
@@ -1705,7 +1978,43 @@ def dataset_file_path(path):
         raise argparse.ArgumentTypeError(str(e)) from e
 
 
-def resolve_registry_path(dataset_id, config_file=None):
+def check_dataset_file(path):
+    """ check_dataset_file
+
+        Inputs:
+        - path (str): candidate path to a dataset file
+
+        Process:
+        - What the multi-page app (app.py) accepts: a .sacc or .txt (MCMC chain)
+        file by extension, or a qp n(z) file by content (see qp_nz_info).
+        plot_many.py keeps check_dataset_extension, since it has no qp view.
+
+        Outputs:
+        - path (str), unchanged, if valid
+        - raises ValueError otherwise, saying why a non-sacc / non-chain file
+        isn't a qp n(z) either
+    """
+    if path.endswith(".sacc") or path.endswith(".txt"):
+        return path
+    try:
+        qp_nz_info(path)
+    except (ValueError, OSError) as e:
+        raise ValueError(f"expected a .sacc file, a .txt chain or a qp n(z) file; {e}") from e
+    return path
+
+
+def any_dataset_file_path(path):
+    """ any_dataset_file_path
+
+        argparse `type=` wrapper around check_dataset_file, for app.py's --file
+    """
+    try:
+        return check_dataset_file(path)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+
+
+def resolve_registry_path(dataset_id, config_file=None, check = check_dataset_extension):
     """ resolve_registry_path
 
         Inputs:
@@ -1718,7 +2027,10 @@ def resolve_registry_path(dataset_id, config_file=None):
         Process:
         - Resolves the dataset's absolute path on disk directly by dataset_id,
         restricted to the working schema (as opposed to production)
-        - Checks that the resolved path is a .sacc or .txt (MCMC chain) file
+        - Checks the resolved path with `check`: by default that it is a .sacc
+        or .txt (MCMC chain) file; app.py passes check_dataset_file, which also
+        accepts qp n(z) files. A dataset stored outside the registry has no
+        absolute path, which is reported as such.
 
         Outputs:
         - path (str): absolute path of the registered dataset
@@ -1727,7 +2039,9 @@ def resolve_registry_path(dataset_id, config_file=None):
 
     registry = DataRegistry(config_file = config_file)
     path     = registry.get_dataset_absolute_path(dataset_id, schema = "working", silent = False)
-    return check_dataset_extension(path)
+    if path is None:
+        raise ValueError(f"dataset_id {dataset_id} is not stored by the Data Registry, so it has no path DEED can open")
+    return check(path)
 
 
 ### Columns shown by the Registry page, in display order

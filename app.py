@@ -10,7 +10,7 @@ Registry dataset_id, removed with x); the pages work on them:
 A switch in the navbar toggles light / dark mode for the page and every figure.
 
 Usage:
-    python app.py [--file path/to/a.sacc] [--file path/to/chain.txt] [--registry-id N] [--host 127.0.0.1] [--port 8050] [--debug]
+    python app.py [--file path/to/a.sacc] [--file path/to/chain.txt] [--file path/to/qp_nz.hdf5] [--registry-id N] [--host 127.0.0.1] [--port 8050] [--debug]
 
 --file and --registry-id are repeatable and can be mixed. For a production
 server (e.g. NERSC Spin), gunicorn serves the Flask object: gunicorn app:server
@@ -26,9 +26,10 @@ from dash.dependencies import ALL, Input, Output, State
 from deed_core import (
     MAX_OVERLAY,
     PROVENANCE_CONFLICT,
+    STYLE_POOL,
     add_dataset,
-    check_dataset_extension,
-    dataset_file_path,
+    any_dataset_file_path,
+    check_dataset_file,
     dataset_kind,
     kill_port,
     normalize_datasets,
@@ -120,7 +121,7 @@ def make_sidebar():
             html.Div("Add data", className = "deed-sidebar-heading"),
             dbc.InputGroup(
                 [
-                    dbc.Input(id = "file-path-input", type = "text", placeholder = "path to .sacc or chain .txt"),
+                    dbc.Input(id = "file-path-input", type = "text", placeholder = "path to .sacc, chain .txt or qp n(z)"),
                     dbc.Button("Add", id = "file-add-button", n_clicks = 0, color = "primary"),
                 ],
                 size      = "sm",
@@ -247,12 +248,13 @@ def update_datasets(file_clicks, registry_clicks, file_submit, registry_submit,
         if not file_path:
             return dash.no_update, status_message("Enter a file path to add.")
         path = os.path.abspath(os.path.expanduser(file_path.strip()))
-        try:
-            check_dataset_extension(path)
-        except ValueError as e:
-            return dash.no_update, status_message(f"Error: {e}")
+        ### Existence first: telling a qp file apart means opening it
         if not os.path.isfile(path):
             return dash.no_update, status_message(f"Error: no such file: {path}")
+        try:
+            check_dataset_file(path)
+        except ValueError as e:
+            return dash.no_update, status_message(f"Error: {e}")
         new, message = add_dataset(datasets, path, origin = "file")
         return new, status_message(message)
 
@@ -279,7 +281,7 @@ def add_from_registry(datasets, dataset_id):
         - (new store contents or dash.no_update, status component)
     """
     try:
-        path = resolve_registry_path(dataset_id)
+        path = resolve_registry_path(dataset_id, check = check_dataset_file)
     except Exception as e:
         return dash.no_update, status_message(f"Error: {e}")
     new, message = add_dataset(datasets, path, origin = f"registry:{dataset_id}")
@@ -288,8 +290,8 @@ def add_from_registry(datasets, dataset_id):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--file", action = "append", default = [], type = dataset_file_path,
-                        help = "path to a local .sacc file or a .txt MCMC chain file (repeatable)")
+    parser.add_argument("--file", action = "append", default = [], type = any_dataset_file_path,
+                        help = "path to a local .sacc file, a .txt MCMC chain file or a qp n(z) HDF5 file (repeatable)")
     parser.add_argument("--registry-id", action = "append", default = [], type = int,
                         help = "dataset_id (in the working schema) to look up in the DESC Data Registry (repeatable)")
     parser.add_argument("--registry-config", default = None, help = "optional dataregistry config file (defaults to NERSC config resolution)")
@@ -304,7 +306,7 @@ def main():
     INITIAL_DATASETS.extend({"path": path, "origin": "file"} for path in args.file)
     for dataset_id in args.registry_id:
         try:
-            path = resolve_registry_path(dataset_id, config_file = args.registry_config)
+            path = resolve_registry_path(dataset_id, config_file = args.registry_config, check = check_dataset_file)
         except Exception as e:
             parser.error(f"--registry-id {dataset_id} lookup failed: {e}")
         origin     = f"registry:{dataset_id}"
@@ -313,10 +315,11 @@ def main():
             parser.error(provenance_conflict_text(origin))
         INITIAL_DATASETS.append({"path": path, "origin": origin, "provenance": provenance})
 
-    for kind, cap in MAX_OVERLAY.items():
-        given = [d for d in INITIAL_DATASETS if dataset_kind(d["path"]) == kind]
+    for pool, cap in MAX_OVERLAY.items():
+        given = [d for d in INITIAL_DATASETS if STYLE_POOL[dataset_kind(d["path"])] == pool]
         if len(given) > cap:
-            parser.error(f"{len(given)} {kind} datasets given, but at most {cap} can be overplotted distinguishably")
+            what = "sacc + qp n(z)" if pool == "sacc" else pool
+            parser.error(f"{len(given)} {what} datasets given, but at most {cap} can be overplotted distinguishably")
 
     try:
         ### use_reloader=False keeps this to one process, so kill_port below

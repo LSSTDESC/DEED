@@ -8,6 +8,8 @@ dash-bootstrap-components==2.0.4
 sacc==2.4
 scipy==1.18.0
 getdist==1.7.7
+# qp n(z) files (HDF5), read directly rather than through qp
+h5py==3.16.0
 
 # lsstdesc-dataregistry deps, listed here because the package itself must be
 # installed with --no-deps (see requirements-dataregistry.txt)

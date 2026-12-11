@@ -18,6 +18,7 @@ from dash.dependencies import Input, Output, State
 from deed_core import (
     CHAIN_PARAMS_WARN,
     DEFAULT_CHAIN_PARAMS,
+    KIND_LABELS,
     LINESTYLE_NAMES,
     PROVENANCE_TAGS,
     PROVENANCE_UNKNOWN,
@@ -37,12 +38,15 @@ from deed_core import (
     make_nz_figure,
     message_figure,
     mixed_provenance_text,
+    nz_entries,
+    nz_frame,
     option_label,
     param_label,
     param_pairs,
     provenance_check,
     provenance_guarded,
     shared_chain_params,
+    shared_nz_tracers,
     shared_sacc_contents,
 )
 
@@ -201,7 +205,8 @@ def make_dataset_list(datasets):
         Process:
         - The sidebar's list of loaded datasets: color swatch, label, kind, the
         second style channel each is drawn with (linestyle for a chain; marker
-        symbol and n(z) linestyle for a sacc file), where it came from, and a
+        symbol and n(z) linestyle for a sacc file; n(z) linestyle for a qp n(z)
+        file), where it came from, and a
         remove button. It doubles as the legend for every overlay, and names each
         dataset in text so identity never rests on color alone.
 
@@ -213,11 +218,12 @@ def make_dataset_list(datasets):
 
     items = []
     for i, d in enumerate(datasets):
-        channel = (
-            f"{SYMBOL_NAMES[d['symbol']]}, {LINESTYLE_NAMES[d['linestyle']]} n(z)"
-            if d["kind"] == "sacc"
-            else f"{LINESTYLE_NAMES[d['linestyle']]} contours"
-        )
+        if d["kind"] == "sacc":
+            channel = f"{SYMBOL_NAMES[d['symbol']]}, {LINESTYLE_NAMES[d['linestyle']]} n(z)"
+        elif d["kind"] == "nz":
+            channel = f"{LINESTYLE_NAMES[d['linestyle']]} n(z)"
+        else:
+            channel = f"{LINESTYLE_NAMES[d['linestyle']]} contours"
         items.append(
             dbc.ListGroupItem(
                 html.Div(
@@ -227,7 +233,7 @@ def make_dataset_list(datasets):
                             [
                                 html.Div(d["label"], className = "fw-semibold text-break"),
                                 html.Div(
-                                    [dbc.Badge(d["kind"], color = "secondary", className = "me-1"), provenance_badge(d), channel],
+                                    [dbc.Badge(KIND_LABELS[d["kind"]], color = "secondary", className = "me-1"), provenance_badge(d), channel],
                                     className = "small text-body-secondary",
                                 ),
                                 html.Div(origin_text(d["origin"]), className = "small text-body-secondary text-break"),
@@ -311,12 +317,48 @@ def make_cov_controls(saccs, prefix):
     ]
 
 
-def make_sacc_tabs(saccs, prefix):
+def make_nz_view(entries, prefix):
+    """ make_nz_view
+
+        Inputs:
+        - entries (list of dict): the sacc and qp n(z) entries whose n(z) this
+        view draws
+        - prefix (str): id prefix of the page
+
+        Process:
+        - The tracer checklist (the union of curve names over the files,
+        annotated with which files lack each -- see shared_nz_tracers) and the
+        n(z) graph. Used as the n(z) tab of the sacc views, and on its own when
+        only qp n(z) files are loaded.
+
+        Outputs:
+        - children (list of components)
+    """
+    tracers, missing = shared_nz_tracers(entries)
+    return [
+        html.Div(
+            [
+                dbc.Label("Tracers", className = "small mb-1"),
+                dbc.Checklist(
+                    id      = f"{prefix}-tracers",
+                    options = [{"label": option_label(t, missing), "value": t} for t in tracers],
+                    value   = tracers,
+                    inline  = True,
+                ),
+            ],
+            className = "deed-controls",
+        ),
+        dcc.Graph(id = f"{prefix}-nz-graph", config = GRAPH_CONFIG),
+    ]
+
+
+def make_sacc_tabs(saccs, prefix, nzs = ()):
     """ make_sacc_tabs
 
         Inputs:
         - saccs (list of dict): the sacc dataset entries this view draws
         - prefix (str): id prefix of the page
+        - nzs (list of dict): qp n(z) entries, overlaid in the n(z) tab only
 
         Process:
         - Data vector / n(z) / Covariance tabs. The data-type selector and the
@@ -328,7 +370,7 @@ def make_sacc_tabs(saccs, prefix):
         Outputs:
         - html.Div holding the alert and the dbc.Tabs
     """
-    data_types, tracers, missing = shared_sacc_contents(saccs)
+    data_types, _, missing = shared_sacc_contents(saccs)
 
     data_vector_tab = [
         dbc.Row(
@@ -354,32 +396,18 @@ def make_sacc_tabs(saccs, prefix):
         ),
     ]
 
-    nz_tab = [
-        html.Div(
-            [
-                dbc.Label("Tracers", className = "small mb-1"),
-                dbc.Checklist(
-                    id      = f"{prefix}-tracers",
-                    options = [{"label": option_label(t, missing), "value": t} for t in tracers],
-                    value   = tracers,
-                    inline  = True,
-                ),
-            ],
-            className = "deed-controls",
-        ),
-        dcc.Graph(id = f"{prefix}-nz-graph", config = GRAPH_CONFIG),
-    ]
+    nz_tab = make_nz_view(list(saccs) + list(nzs), prefix)
 
     tabs = dbc.Tabs(
         [
             dbc.Tab(data_vector_tab, label = "Data vector", tab_id = "dv"),
-            dbc.Tab(nz_tab, label = "n(z)", tab_id = "nz"),
+            dbc.Tab(nz_tab, label = f"n(z){' + qp' if nzs else ''}", tab_id = "nz"),
             dbc.Tab(make_cov_controls(saccs, prefix), label = "Covariance", tab_id = "cov"),
         ],
         active_tab = "dv",
         className  = "mb-3",
     )
-    return html.Div([provenance_alert(saccs), tabs])
+    return html.Div([provenance_alert(list(saccs) + list(nzs)), tabs])
 
 
 ### ----------------------------------------------------------- chain views
@@ -649,12 +677,12 @@ def register_view_callbacks(prefix, select, extra_inputs = ()):
         theme_input, store_input, *extra_inputs,
     )
     def update_nz(selected_tracers, dark, datasets, *extra):
-        theme = theme_of(dark)
-        saccs = datasets_of_kind(select(datasets, *extra), "sacc")
-        if not saccs:
+        theme   = theme_of(dark)
+        entries = nz_entries(select(datasets, *extra))
+        if not entries:
             return apply_theme(go.Figure(), theme)
-        nz_frames = [load_dataset_bundle(d["path"])[2] for d in saccs]
-        return apply_theme(provenance_guarded(saccs, lambda: make_nz_figure(saccs, nz_frames, selected_tracers or [], theme = theme), theme), theme)
+        nz_frames = [nz_frame(d) for d in entries]
+        return apply_theme(provenance_guarded(entries, lambda: make_nz_figure(entries, nz_frames, selected_tracers or [], theme = theme), theme), theme)
 
     @dash.callback(
         Output(f"{prefix}-cov-graph", "figure"),

@@ -20,6 +20,13 @@ dash.register_page(__name__, path = "/registry", name = "Registry", order = 2, t
 
 LOADABLE_EXTENSIONS = {".sacc": "sacc", ".txt": "chain"}
 
+### HDF5 files might be qp n(z) files, which DEED loads, or one of the many
+### other HDF5 products (catalogs, maps), which it doesn't. Only opening the file
+### tells them apart, so they get an Add button that checks on click (and
+### reports why, if it isn't one). They're kept out of the default "loadable"
+### search, which would otherwise fill up with multi-GB catalogs.
+MAYBE_LOADABLE_EXTENSIONS = {".hdf5": "hdf5: qp n(z)?", ".h5": "hdf5: qp n(z)?"}
+
 layout = html.Div(
     [
         html.Div(
@@ -46,6 +53,7 @@ layout = html.Div(
                                             options = [{"label": "Files DEED can load", "value": "loadable"},
                                                        {"label": ".sacc only", "value": ".sacc"},
                                                        {"label": ".txt (chains) only", "value": ".txt"},
+                                                       {"label": ".hdf5 (qp n(z), among others)", "value": ".hdf5"},
                                                        {"label": "Any type", "value": "any"}])], md = 3),
                         dbc.Col(dbc.Button("Search", id = "reg-search", n_clicks = 0, color = "primary", size = "sm", className = "w-100"),
                                 md = 2, className = "d-flex align-items-end"),
@@ -95,9 +103,11 @@ def loadable_kind(relative_path):
         - relative_path (str or None): the dataset's path inside the registry
 
         Outputs:
-        - "sacc" / "chain" if DEED can load it, else None
+        - "sacc" / "chain" if DEED can load it, "hdf5: qp n(z)?" if it might
+        (see MAYBE_LOADABLE_EXTENSIONS), else None
     """
-    return LOADABLE_EXTENSIONS.get(os.path.splitext(relative_path or "")[1])
+    extension = os.path.splitext(relative_path or "")[1]
+    return LOADABLE_EXTENSIONS.get(extension) or MAYBE_LOADABLE_EXTENSIONS.get(extension)
 
 
 @dash.callback(

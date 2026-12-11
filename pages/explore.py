@@ -2,9 +2,9 @@
 
 Pick a dataset from the ones in the sidebar. Every kind gets a description of
 what the file is (from describe_file.py); a sacc file then gets a table of its
-contents and the Data vector / n(z) / Covariance tabs for that file alone; a
-chain gets the getdist plot of any of its parameters and a numeric summary of
-the selected ones.
+contents and the Data vector / n(z) / Covariance tabs for that file alone; a qp
+n(z) file gets a table of its curves and the n(z) view; a chain gets the getdist
+plot of any of its parameters and a numeric summary of the selected ones.
 """
 import os
 
@@ -14,8 +14,8 @@ import numpy as np
 from dash import html
 from dash.dependencies import Input, Output, State
 
-from deed_core import chain_summary, data_type_label, dataset_kind, load_dataset_bundle, natural_key
-from deed_ui import card, empty_state, make_chain_view, make_sacc_tabs, origin_text, provenance_badge, register_view_callbacks, swatch
+from deed_core import KIND_LABELS, chain_summary, data_type_label, dataset_kind, load_dataset_bundle, load_qp_nz, natural_key, nz_mean_z, qp_nz_info
+from deed_ui import card, empty_state, make_chain_view, make_nz_view, make_sacc_tabs, origin_text, provenance_alert, provenance_badge, register_view_callbacks, swatch
 from describe_file import describe_file
 
 dash.register_page(__name__, path = "/explore", name = "Explore", order = 0, title = "DEED -- Explore")
@@ -64,7 +64,7 @@ def selected_entry(datasets, path):
 )
 def update_dataset_selector(datasets, current):
     datasets = datasets or []
-    options  = [{"label": f"{d['label']} ({d['kind']})", "value": d["path"]} for d in datasets]
+    options  = [{"label": f"{d['label']} ({KIND_LABELS[d['kind']]})", "value": d["path"]} for d in datasets]
     paths    = [d["path"] for d in datasets]
     ### Keep the current choice while it stays loaded; otherwise take the first
     return options, current if current in paths else (paths[0] if paths else None)
@@ -149,6 +149,55 @@ def make_sacc_contents_table(entry):
     return [table, footer]
 
 
+def make_qp_contents_table(entry):
+    """ make_qp_contents_table
+
+        Inputs:
+        - entry (dict): a qp n(z) dataset entry
+
+        Process:
+        - One row per curve: its mean redshift, the redshift of its peak, and
+        the range holding the central 95% of it.
+
+        Outputs:
+        - [dbc.Table, footer]
+    """
+    info  = qp_nz_info(entry["path"])
+    nz_df = load_qp_nz(entry["path"])
+    rows  = []
+    for name in info["names"]:
+        sub = nz_df[nz_df["tracer"] == name]
+        z, nz = sub["z"].to_numpy(), sub["nz"].to_numpy()
+        cdf   = np.concatenate([[0.0], np.cumsum(0.5 * (nz[1:] + nz[:-1]) * np.diff(z))])
+        lo, hi = (np.interp([0.025, 0.975], cdf / cdf[-1], z) if cdf[-1] > 0 else (np.nan, np.nan))
+        rows.append(
+            html.Tr(
+                [
+                    html.Td(name),
+                    html.Td(f"{nz_mean_z(sub):.3f}", className = "text-end"),
+                    html.Td(f"{z[np.argmax(nz)]:.3f}", className = "text-end"),
+                    html.Td(f"{lo:.3f} – {hi:.3f}", className = "text-end"),
+                ]
+            )
+        )
+    table = dbc.Table(
+        [
+            html.Thead(html.Tr([html.Th("Curve"), html.Th("Mean z", className = "text-end"), html.Th("Peak z", className = "text-end"),
+                                html.Th("Central 95%", className = "text-end")])),
+            html.Tbody(rows),
+        ],
+        size      = "sm",
+        hover     = True,
+        className = "mb-2",
+    )
+    layout_text = "TXPipe layout (qp/ group): rows are tomographic bins, the last the 2D n(z)" if info["nested"] else "plain qp layout"
+    footer = html.Div(
+        f"qp {info['pdf_type']} ensemble · {info['n_rows']} curves · {layout_text} · each curve normalized to unit area",
+        className = "small text-body-secondary",
+    )
+    return [table, footer]
+
+
 @dash.callback(
     Output("exp-content", "children"),
     Input("exp-dataset", "value"),
@@ -165,6 +214,12 @@ def update_explore_content(path, datasets):
         children += [
             card("Contents", make_sacc_contents_table(entry)),
             card("Views", make_sacc_tabs(chosen, "exp")),
+        ]
+    elif entry["kind"] == "nz":
+        children += [
+            card("Contents", make_qp_contents_table(entry)),
+            card("n(z)", [provenance_alert(chosen), *make_nz_view(chosen, "exp")],
+                 subtitle = "Each curve normalized to unit area. Hover for its mean redshift."),
         ]
     else:
         children.append(

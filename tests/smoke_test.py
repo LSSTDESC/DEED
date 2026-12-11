@@ -10,9 +10,11 @@ Usage (from the repo root, venv active):
 
 The .sacc checks use the example file in the repo. The chain checks need
 chain_2x2pt_lcdm_SR_maglim.txt and chain_3x2pt_lcdm_SR_maglim.txt (DES Y3) in
-$DEED_TEST_CHAIN_DIR (default ~/DEED/example_analysis_files), and the registry
-checks need a readable dataregistry config (i.e. a DESC account at NERSC);
-whichever is missing is reported as skipped rather than failed.
+$DEED_TEST_CHAIN_DIR (default ~/DEED/example_analysis_files); the qp n(z) checks
+need qp_nz_LSST_dropouts_example.hdf5 (an interp n(z)) and
+qp_norm_shearBias_example.hdf5 (a non-n(z) qp file) in the same directory. The
+registry checks need a readable dataregistry config (i.e. a DESC account at
+NERSC). Whichever is missing is reported as skipped rather than failed.
 """
 import json
 import os
@@ -27,6 +29,14 @@ CHAIN_DIR = os.path.expanduser(os.environ.get("DEED_TEST_CHAIN_DIR", "~/DEED/exa
 CHAIN_PATHS = [os.path.join(CHAIN_DIR, f) for f in ("chain_2x2pt_lcdm_SR_maglim.txt", "chain_3x2pt_lcdm_SR_maglim.txt")]
 CHAIN_PARAMS = ["cosmological_parameters--omega_m", "cosmological_parameters--sigma_8"]
 HAVE_CHAINS = all(os.path.isfile(p) for p in CHAIN_PATHS)
+
+QP_NZ_PATH    = os.path.join(CHAIN_DIR, "qp_nz_LSST_dropouts_example.hdf5")
+QP_NOT_NZ     = os.path.join(CHAIN_DIR, "qp_norm_shearBias_example.hdf5")
+QP_NZ_NAMES   = ["uDropouts", "gDropouts", "all"]
+HAVE_QP       = os.path.isfile(QP_NZ_PATH) and os.path.isfile(QP_NOT_NZ)
+### dataset_id 27: desy3_shear_photoz_stack v1.0.0, a TXPipe-layout hist n(z)
+### (4 tomographic bins + the 2D row), in the working schema
+QP_REGISTRY_ID = 27
 
 ### Where dataregistry looks for its config when none is given (dataregistry 1.7.0, db_basic.py)
 REGISTRY_CONFIGS = [os.environ.get("DATAREG_CONFIG", ""),
@@ -51,6 +61,7 @@ def skip(name, reason):
 
 NO_CHAINS   = f"chain files not found in {CHAIN_DIR} (set DEED_TEST_CHAIN_DIR)"
 NO_REGISTRY = "no readable dataregistry config (needs DESC access at NERSC)"
+NO_QP       = f"qp example files not found in {CHAIN_DIR} (set DEED_TEST_CHAIN_DIR)"
 
 
 def post_callback(client, outputs, inputs, state = (), changed = None):
@@ -357,6 +368,56 @@ def test_app():
                                      [("exp-chain-params", "value", CHAIN_PARAMS), ("exp-dataset", "value", datasets[0]["path"])])
         check("explore chain summary ignores a sacc path", status in (200, 204))
 
+    ### qp n(z) files: detected by content, sharing the sacc style pool, drawn in
+    ### the n(z) view with or without sacc files, and on /explore
+    if not HAVE_QP:
+        skip("qp n(z) views", NO_QP)
+    else:
+        check("qp n(z) detected by content", deed_core.dataset_kind(QP_NZ_PATH) == "nz" and deed_core.dataset_kind(QP_NOT_NZ) == "sacc")
+        mixed_nz = deed_core.normalize_datasets([SACC_PATH, QP_NZ_PATH])
+        qp_entry = mixed_nz[1]
+        check("qp n(z) shares the sacc style pool", qp_entry["kind"] == "nz" and qp_entry["slot"] == 1 and qp_entry["linestyle"] == "--",
+              str(qp_entry))
+        nz_df = deed_core.load_qp_nz(QP_NZ_PATH)
+        areas = [float(deed_core.np.trapezoid(g["nz"], g["z"])) for _, g in nz_df.groupby("tracer")]
+        check("qp n(z) curves normalized", sorted(nz_df["tracer"].unique()) == sorted(QP_NZ_NAMES) and all(abs(a - 1) < 1e-6 for a in areas),
+              str(areas))
+
+        mixed_store = ("dataset-store", "data", mixed_nz)
+        status, resp = post_callback(client, [("dataset-panel", "children"), ("dataset-count", "children")], [mixed_store])
+        check("sidebar lists a qp n(z) file", status == 200 and "qp n(z)" in json.dumps(resp))
+
+        status, resp = post_callback(client, [("cmp-content", "children")], [mixed_store])
+        cmp_ids = find_ids(resp["response"]["cmp-content"]["children"]) if status == 200 else set()
+        check("compare: sacc + qp n(z) content", {"cmp-dv-graph", "cmp-nz-graph", "cmp-tracers"} <= cmp_ids and "uDropouts" in json.dumps(resp),
+              str(sorted(cmp_ids))[:200])
+
+        status, resp = post_callback(client, [("cmp-nz-graph", "figure")],
+                                     [("cmp-tracers", "value", ["src0", "uDropouts", "all"]), ("theme-switch", "value", False), mixed_store])
+        traces = resp["response"]["cmp-nz-graph"]["figure"]["data"] if status == 200 else []
+        groups = sorted({t.get("legendgroup") for t in traces})
+        check("compare n(z) overlays sacc and qp", len(traces) == 3 and groups == sorted({d["label"] for d in mixed_nz})
+              and all("mean z=" in t["hovertemplate"] for t in traces), f"{len(traces)} traces, groups {groups}")
+
+        qp_store = ("dataset-store", "data", deed_core.normalize_datasets([QP_NZ_PATH]))
+        status, resp = post_callback(client, [("cmp-content", "children")], [qp_store])
+        cmp_ids = find_ids(resp["response"]["cmp-content"]["children"]) if status == 200 else set()
+        check("compare: qp n(z) on its own", {"cmp-nz-graph", "cmp-tracers"} <= cmp_ids and "cmp-dv-graph" not in cmp_ids, str(sorted(cmp_ids)))
+
+        status, resp = post_callback(client, [("cmp-nz-graph", "figure")],
+                                     [("cmp-tracers", "value", QP_NZ_NAMES), ("theme-switch", "value", True), qp_store])
+        fig = resp["response"]["cmp-nz-graph"]["figure"] if status == 200 else {}
+        check("qp n(z) figure (dark), watermarked as untagged", len(fig.get("data", [])) == 3 and deed_core.PROVENANCE_WATERMARK in json.dumps(fig))
+
+        status, resp = post_callback(client, [("exp-content", "children")], [("exp-dataset", "value", QP_NZ_PATH), qp_store])
+        exp_ids = find_ids(resp["response"]["exp-content"]["children"]) if status == 200 else set()
+        check("explore content (qp n(z))", {"exp-nz-graph", "exp-tracers"} <= exp_ids and "Mean z" in json.dumps(resp), str(sorted(exp_ids)))
+
+        status, resp = post_callback(client, [("exp-nz-graph", "figure")],
+                                     [("exp-tracers", "value", ["gDropouts"]), ("theme-switch", "value", False), qp_store,
+                                      ("exp-dataset", "value", QP_NZ_PATH)])
+        check("explore n(z) (qp)", status == 200 and len(resp["response"]["exp-nz-graph"]["figure"]["data"]) == 1)
+
     ### Sidebar add / remove, and /registry
     def update_datasets(trigger, store_data, remove = (), registry_add = (), file_path = None, dataset_id = None):
         return post_callback(
@@ -386,6 +447,16 @@ def test_app():
     status, resp = update_datasets("file-add-button.n_clicks", added, file_path = "/no/such/file.sacc")
     check("add missing file -> error", status == 200 and "no such file" in json.dumps(resp["response"]["registry-status"]))
 
+    if not HAVE_QP:
+        skip("add qp n(z) by path", NO_QP)
+    else:
+        status, resp = update_datasets("file-add-button.n_clicks", added, file_path = QP_NZ_PATH)
+        with_qp = resp["response"]["dataset-store"]["data"] if status == 200 else []
+        check("add qp n(z) by path", [d["kind"] for d in with_qp] == ["sacc", "nz"] and "qp n(z)" in json.dumps(resp["response"]["registry-status"]))
+        status, resp = update_datasets("file-add-button.n_clicks", added, file_path = QP_NOT_NZ)
+        check("add non-n(z) qp file -> error", status == 200 and "dataset-store" not in resp["response"]
+              and "hist and interp" in json.dumps(resp["response"]["registry-status"]))
+
     after = added
     if not HAVE_REGISTRY:
         skip("registry search, results, add from registry", NO_REGISTRY)
@@ -405,6 +476,14 @@ def test_app():
         status, resp = update_datasets('{"index":46,"type":"registry-add"}.n_clicks', added, registry_add = [add_button])
         after = resp["response"].get("dataset-store", {}).get("data", added) if status == 200 else added
         check("add from registry page", [d["origin"] for d in after] == ["file", "registry:46"], json.dumps(resp)[:200] if resp else str(status))
+
+        status, resp = update_datasets("registry-load-button.n_clicks", added, dataset_id = QP_REGISTRY_ID)
+        reg_qp = resp["response"].get("dataset-store", {}).get("data", []) if status == 200 else []
+        check(f"add qp n(z) from registry ({QP_REGISTRY_ID})", [d["kind"] for d in reg_qp] == ["sacc", "nz"],
+              json.dumps(resp)[:300] if resp else str(status))
+        if len(reg_qp) == 2:
+            names = deed_core.qp_nz_info(reg_qp[1]["path"])["names"]
+            check("TXPipe layout: bins + 2D row", names == ["bin 0", "bin 1", "bin 2", "bin 3", "bin all (2D)"], str(names))
 
     remove = [{"id": {"type": "dataset-remove", "index": i}, "property": "n_clicks", "value": 1 if i == 0 else 0} for i in range(len(after))]
     status, resp = update_datasets('{"index":0,"type":"dataset-remove"}.n_clicks', after, remove = remove)
